@@ -1,0 +1,5 @@
+[run]
+branch = True
+source = pascal
+omit = */tests/*
+patch = subprocess
