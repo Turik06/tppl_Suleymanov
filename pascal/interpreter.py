@@ -74,5 +74,9 @@ def evaluate(node: Expression, scopes: list[Scope]) -> int | float:
             if right == 0:
                 raise ExecutionError(node.right_start, "division by zero")
             return left / right
+        case "%":
+            if right == 0:
+                raise ExecutionError(node.right_start, "division by zero")
+            return left % right
         case _:
             raise ExecutionError(node.op, f"invalid operator {node.op.value!r}")

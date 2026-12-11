@@ -1,6 +1,6 @@
 from .errors import PascalError
 from .lexer import Lexer, Token, TokenType
-from .nodes import Assignment, BinOp, Block, Expression, Number, Statement, UnaryOp, Variable
+from .nodes import Assignment, BinOp, Block, Expression, Number, Statement, UnaryOp, Variable, Print
 
 
 class ParseError(PascalError):
@@ -80,7 +80,7 @@ class Parser:
 
     def term(self) -> Expression:
         result = self.factor()
-        while self.current.type == TokenType.OPERATOR and self.current.value in ("*", "/"):
+        while self.current.type == TokenType.OPERATOR and self.current.value in ("*", "/","%"):
             op = self.advance()
             right_start = self.current
             result = BinOp(result, op, self.factor(), right_start)

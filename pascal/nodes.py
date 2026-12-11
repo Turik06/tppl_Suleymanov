@@ -28,8 +28,12 @@ class BinOp:
     right: Expression
     right_start: Token
 
+@dataclass(frozen=True)
+class Print:
+    value: Expression
+    
 
-Expression = Number | Variable | UnaryOp | BinOp
+Expression = Number | Variable | UnaryOp | BinOp | Print
 
 
 @dataclass(frozen=True)
@@ -43,4 +47,4 @@ class Block:
     statements: list[Statement]
 
 
-Statement = Assignment | Block
+Statement = Assignment | Block | Print

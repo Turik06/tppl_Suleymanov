@@ -16,6 +16,7 @@ class TokenType(Enum):
     RPAREN = auto()
     DOT = auto()
     EOF = auto()
+    PRINT = auto()
 
 
 @dataclass(frozen=True)
@@ -34,12 +35,13 @@ class LexicalError(PascalError):
 
 
 class Lexer:
-    keywords = {"BEGIN": TokenType.BEGIN, "END": TokenType.END}
+    keywords = {"BEGIN": TokenType.BEGIN, "END": TokenType.END,"PRINT":TokenType.PRINT}
     single_char_tokens = {
         "+": TokenType.OPERATOR,
         "-": TokenType.OPERATOR,
         "*": TokenType.OPERATOR,
         "/": TokenType.OPERATOR,
+        "%":TokenType.OPERATOR, 
         ";": TokenType.SEMI,
         "(": TokenType.LPAREN,
         ")": TokenType.RPAREN,
