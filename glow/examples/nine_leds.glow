@@ -1,0 +1,5 @@
+leds 9;
+set 8 color #00FF00;
+on 8;
+wait 250ms;
+off 8;

@@ -1,0 +1,15 @@
+leds 6;
+
+set 0 color #FFFFFF;
+set 1 color #FFFFFF;
+set 2 color #0000FF;
+set 3 color #0000FF;
+set 4 color #FF0000;
+set 5 color #FF0000;
+
+repeat 3 {
+    on all;
+    wait 500ms;
+    off all;
+    wait 500ms;
+}
