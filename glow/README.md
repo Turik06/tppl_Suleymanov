@@ -81,7 +81,7 @@ python main.py examples/nine_leds.glow --port /dev/ttyUSB0 --device-leds 16
 
 ## Проверка с эмулятором на Linux
 
-Понадобятся утилита `socat`, файл `simulator.py` из задания и пакет `pyserial` для эмулятора. Откройте три терминала в каталоге `glow`.
+Понадобятся утилита `socat` и пакет `pyserial` для [эмулятора](materials/simulator.py). Откройте три терминала в каталоге `glow`.
 
 **Терминал 1.** Создайте пару портов и оставьте процесс запущенным. Ключ `-v` показывает кадры и ответы.
 
@@ -91,16 +91,16 @@ socat -d -d -v PTY,raw,echo=0 PTY,raw,echo=0
 
 Подставьте в следующие команды пути из двух строк `PTY is ...` вместо `/dev/pts/12` и `/dev/pts/13`.
 
-**Терминал 2.** Запустите эмулятор на первом порту. Подставьте путь к своему файлу `simulator.py`. Если `pyserial` уже установлен, используйте эту команду.
+**Терминал 2.** Запустите эмулятор на первом порту. Если `pyserial` уже установлен, используйте эту команду.
 
 ```bash
-python "/путь/к/simulator.py" /dev/pts/12
+python materials/simulator.py /dev/pts/12
 ```
 
 При наличии `uv` можно запустить эмулятор с изолированной зависимостью одной командой.
 
 ```bash
-uv run --no-project --with pyserial python "/путь/к/simulator.py" /dev/pts/12
+uv run --no-project --with pyserial python materials/simulator.py /dev/pts/12
 ```
 
 **Терминал 3.** После сообщения `Send: READY` запустите Glow на втором порту.
@@ -110,6 +110,12 @@ python main.py examples/blink.glow --port /dev/pts/13
 ```
 
 Эмулятор принимает ровно восемь цветов. В первом терминале для этого примера пройдут девять кадров с ответами `OK`. В третьем терминале программа завершится примерно через три секунды с кодом `0`. Остановить эмулятор и `socat` можно сочетанием Ctrl+C в соответствующих терминалах.
+
+Для проверки самого эмулятора можно запустить [тестовый клиент](materials/client.py) на втором порту.
+
+```bash
+uv run --no-project --with pyserial python materials/client.py /dev/pts/13
+```
 
 ## Ошибки
 
