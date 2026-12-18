@@ -11,6 +11,7 @@ from .errors import DeviceError
 from .interpreter import Interpreter, LedState, Snapshot
 
 DEFAULT_DEVICE_LEDS = 8
+STARTUP_WAIT = 2.0
 
 
 def effective_color(led: LedState) -> tuple[int, int, int]:
@@ -61,10 +62,11 @@ class SerialDevice:
         self._fd = os.open(self.port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
         try:
             self._configure()
-            if select.select([self._fd], [], [], min(0.2, self.timeout))[0]:
-                greeting = self._read_response(time.monotonic() + self.timeout)
-                if greeting != b"READY":
-                    raise DeviceError(f"Ожидалось READY, получено {greeting!r}")
+            deadline = time.monotonic() + STARTUP_WAIT
+            with suppress(TimeoutError):
+                while self._read_response(deadline) != b"READY":
+                    pass
+            termios.tcflush(self._fd, termios.TCIFLUSH)
         except BaseException:
             self.close()
             raise
@@ -98,6 +100,9 @@ class SerialDevice:
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0 or not select.select([self._fd], [], [], remaining)[0]:
+                message = bytes(response).removesuffix(b"\r")
+                if message in (b"READY", b"OK", b"ERR"):
+                    return message
                 raise TimeoutError(f"Истекло время ожидания ответа от {self.port}")
             char = os.read(self._fd, 1)
             if not char:

@@ -17,6 +17,9 @@ class SerialDeviceTests(unittest.TestCase):
         self.addCleanup(os.close, self.master)
         self.addCleanup(os.close, self.slave)
         self.port = os.ttyname(self.slave)
+        startup_wait = patch("interpreter.device.STARTUP_WAIT", 0.05)
+        startup_wait.start()
+        self.addCleanup(startup_wait.stop)
 
     def test_ready_and_two_frames_on_one_connection(self):
         original = termios.tcgetattr(self.slave)
@@ -53,17 +56,30 @@ class SerialDeviceTests(unittest.TestCase):
             self.assertEqual(termios.tcgetattr(self.slave), original)
 
     def test_incomplete_reply_times_out(self):
+        for reply in (b"O", b"OKjunk"):
+            with self.subTest(reply=reply), SerialDevice(self.port, timeout=0.05) as device:
+                os.write(self.master, reply)
+                with self.assertRaises(TimeoutError):
+                    device.send_frame("F000000\n")
+
+    def test_reply_without_newline(self):
         with SerialDevice(self.port, timeout=0.05) as device:
-            os.write(self.master, b"O")
-            with self.assertRaises(TimeoutError):
+            for reply in (b"OK", b"OK\r"):
+                os.write(self.master, reply)
+                device.send_frame("F000000\n")
+            os.write(self.master, b"ERR")
+            with self.assertRaisesRegex(DeviceError, "ERR"):
                 device.send_frame("F000000\n")
 
-    def test_bad_greeting_closes_port(self):
+    def test_startup_discards_noise(self):
         original = termios.tcgetattr(self.slave)
-        os.write(self.master, b"BAD\n")
-        with self.assertRaisesRegex(DeviceError, "BAD"), SerialDevice(self.port):
-            self.fail("Ожидалась ошибка при подключении")
-        self.assertEqual(termios.tcgetattr(self.slave), original)
+        for greeting in (b"BOOT\nREADY\nnoise\n", b"BOOT\nREADY", b"noise"):
+            with self.subTest(greeting=greeting):
+                os.write(self.master, greeting)
+                with SerialDevice(self.port, timeout=0.05) as device:
+                    os.write(self.master, b"OK\n")
+                    device.send_frame("F000000\n")
+                self.assertEqual(termios.tcgetattr(self.slave), original)
 
     def test_missing_port_and_non_serial_file(self):
         for port in ("/dev/null/missing", "/dev/null"):
