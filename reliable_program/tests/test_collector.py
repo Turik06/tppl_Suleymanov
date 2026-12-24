@@ -31,7 +31,6 @@ def sensor(respond):
                     return
                 sock.sendall(data[:2])
                 sock.sendall(data[2:])
-            # Здесь сервер больше не отвечает.
             incoming.read()
 
     with ThreadingTCPServer(("127.0.0.1", 0), handle) as server:

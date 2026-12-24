@@ -10,7 +10,6 @@ MAX_BAD_PACKETS = 3
 
 
 def exchange(sock, command, size, deadline, timeout, stop):
-    # Читаем ответ по частям с общим тайм-аутом.
     now = time.monotonic()
     end = min(deadline, now + timeout)
     if stop.is_set() or end <= now:
@@ -25,7 +24,6 @@ def exchange(sock, command, size, deadline, timeout, stop):
             raise TimeoutError(f"получено {len(data)}/{size} байт")
         sock.settimeout(min(left, 0.1))
         try:
-            # Читаем и лишние байты, чтобы заметить слишком длинный пакет.
             part = sock.recv(4096)
         except TimeoutError:
             continue
@@ -95,7 +93,6 @@ class Requester:
                 if stop.is_set() or time.monotonic() >= deadline:
                     return
                 log(f"{stage} {type(error).__name__}: {error}")
-                # Сначала пробуем тот же адрес, если он отвечал.
                 if self.received > before:
                     failures = 0
                     continue

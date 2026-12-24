@@ -45,7 +45,6 @@ class Collector:
             self.failed = True
             self.stop.set()
             print(f"Ошибка записи {self.path}: {error}", file=sys.stderr)
-            # Освобождаем очередь, чтобы потоки могли завершиться.
             if not finished:
                 while self.q.get() is not None:
                     pass
@@ -91,7 +90,7 @@ def collect(collectors, args, progress=None):
             if thread.is_alive():
                 thread.join()
         for collector in collectors:
-            collector.q.put(None)  # Конец очереди.
+            collector.q.put(None)
         for writer in writers:
             writer.join()
 

@@ -24,7 +24,6 @@ class Sensor:
         return self.layout.unpack(payload)
 
     def key(self, data):
-        # Считаем -0 и +0 одинаковыми. Все NaN тоже.
         if self.port == 5123:
             timestamp, temp, pressure = data
             if temp == 0:
