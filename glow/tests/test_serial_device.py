@@ -37,7 +37,7 @@ class SerialDeviceTests(unittest.TestCase):
         self.assertEqual(termios.tcgetattr(self.slave), original)
 
     def test_reconnect_and_late_ready(self):
-        for reply in (b"OK\n", b"READY\nOK\n"):
+        for reply in (b"OK\n", b" OK \r\n", b"READY\nOK\n"):
             with self.subTest(reply=reply), self.open_device(timeout=0.05) as device:
                 os.write(self.master, reply)
                 device.send_frame("F" + "000000" * 8 + "\n")
@@ -62,11 +62,11 @@ class SerialDeviceTests(unittest.TestCase):
                 device.send_frame("F000000\n")
             self.assertEqual(termios.tcgetattr(self.slave), original)
 
-    def test_incomplete_reply_times_out(self):
-        for reply in (b"O", b"OKjunk"):
+    def test_missing_or_incomplete_reply_times_out(self):
+        for reply in (b"", b"O", b"OKjunk"):
             with self.subTest(reply=reply), self.open_device(timeout=0.05) as device:
                 os.write(self.master, reply)
-                with self.assertRaises(TimeoutError):
+                with self.assertRaisesRegex(TimeoutError, "ожидания ответа.*0.05 с.*115200"):
                     device.send_frame("F000000\n")
 
     def test_reply_without_newline(self):
@@ -88,6 +88,14 @@ class SerialDeviceTests(unittest.TestCase):
                     device.send_frame("F000000\n")
                 self.assertEqual(termios.tcgetattr(self.slave), original)
 
+    def test_startup_waits_for_first_data_then_for_quiet_port(self):
+        os.write(self.master, b"READY\n")
+        with (
+            patch("interpreter.device.select.select", wraps=select.select) as poll,
+            SerialDevice(self.port),
+        ):
+            self.assertEqual([c.args[3] for c in poll.call_args_list], [2.0, 0.2])
+
     def test_missing_port_and_non_serial_file(self):
         for port in ("/dev/null/missing", "/dev/null"):
             with self.subTest(port=port), self.assertRaises(OSError), SerialDevice(port):
@@ -96,10 +104,10 @@ class SerialDeviceTests(unittest.TestCase):
     def test_partial_writes_send_whole_frame(self):
         with self.open_device(timeout=0.05) as device:
             os.write(self.master, b"OK\n")
-            with patch("interpreter.device.os.write", side_effect=[3, 5]) as write:
+            with patch.object(device._stream, "write", side_effect=[3, 5]) as write:
                 device.send_frame("F010203\n")
-        self.assertEqual(write.call_args_list[0].args[1], b"F010203\n")
-        self.assertEqual(write.call_args_list[1].args[1], b"0203\n")
+        self.assertEqual(write.call_args_list[0].args[0], b"F010203\n")
+        self.assertEqual(write.call_args_list[1].args[0], b"0203\n")
 
     def test_closed_port_cannot_be_used(self):
         with self.open_device(timeout=0.05) as device:
@@ -117,10 +125,10 @@ class SerialDeviceTests(unittest.TestCase):
 
     def test_disconnection_during_write_or_read(self):
         with self.open_device(timeout=0.05) as device:
-            with patch("interpreter.device.os.write", return_value=0), self.assertRaises(ConnectionError):
+            with patch.object(device._stream, "write", return_value=0), self.assertRaises(ConnectionError):
                 device.send_frame("F010203\n")
             os.write(self.master, b"OK\n")
-            with patch("interpreter.device.os.read", return_value=b""), self.assertRaises(ConnectionError):
+            with patch.object(device._stream, "read", return_value=b""), self.assertRaises(ConnectionError):
                 device.send_frame("F010203\n")
 
 
@@ -138,7 +146,7 @@ class RunDeviceTests(unittest.TestCase):
                 run_device(Parser("leds 9;").parse(), "port")
             serial.assert_not_called()
 
-    def test_wait_starts_at_last_frame_and_includes_trailing_wait(self):
+    def test_wait_starts_after_confirmation_and_includes_trailing_wait(self):
         program = Parser("""leds 1;
 set all color #FF0000;
 on 0;
@@ -146,41 +154,35 @@ wait 500ms;
 off 0;
 wait 1s;
 """).parse()
-        with patch("interpreter.device.SerialDevice") as serial, patch("interpreter.device.time") as clock:
+        with patch("interpreter.device.SerialDevice") as serial, patch("interpreter.device.time.sleep") as sleep:
             device = serial.return_value.__enter__.return_value
-            clock.monotonic.return_value = 10.0
-
-            def advance(seconds):
-                clock.monotonic.return_value += seconds
-
-            clock.sleep.side_effect = advance
-            device.send_frame.side_effect = lambda frame: advance(0.0625)
-            elapsed = run_device(program, "port", device_leds=2)
-            self.assertEqual(elapsed, 1500)
-            self.assertEqual(device.send_frame.call_args_list, [
-                call("F000000000000\n"), call("F000000000000\n"),
-                call("FFF0000000000\n"), call("F000000000000\n"),
+            device.attach_mock(sleep, "wait")
+            self.assertEqual(run_device(program, "port", device_leds=2), 1500)
+            self.assertEqual(device.method_calls, [
+                call.send_frame("F000000000000\n"),
+                call.send_frame("F000000000000\n"),
+                call.send_frame("FFF0000000000\n"),
+                call.wait(0.5),
+                call.send_frame("F000000000000\n"),
+                call.wait(1.0),
             ])
-            self.assertEqual(clock.sleep.call_args_list, [call(0.4375), call(0.9375)])
-            self.assertEqual(clock.monotonic.return_value, 11.625)
             serial.return_value.__exit__.assert_called_once()
 
-    def test_slow_reply_and_consecutive_waits(self):
-        program = Parser("leds 1; wait 0ms; wait 125ms; wait 375ms; on 0;").parse()
-        with patch("interpreter.device.SerialDevice") as serial, patch("interpreter.device.time") as clock:
-            clock.monotonic.side_effect = [1.0, 1.25, 1.25, 1.5]
+    def test_consecutive_waits_do_not_send_frames(self):
+        program = Parser("leds 1; wait 0ms; wait 125ms; wait 375ms;").parse()
+        with patch("interpreter.device.SerialDevice") as serial, patch("interpreter.device.time.sleep") as sleep:
             self.assertEqual(run_device(program, "port"), 500)
-            clock.sleep.assert_called_once_with(0.25)
-            self.assertEqual(serial.return_value.__enter__.return_value.send_frame.call_count, 2)
+            self.assertEqual(sleep.call_args_list, [call(0.125), call(0.375)])
+            device = serial.return_value.__enter__.return_value
+            device.send_frame.assert_called_once_with("F" + "000000" * 8 + "\n")
 
     def test_error_stops_execution_and_closes_port(self):
         program = Parser("leds 1; on 0; wait 1s; off 0;").parse()
-        with patch("interpreter.device.SerialDevice") as serial, patch("interpreter.device.time") as clock:
-            clock.monotonic.return_value = 1.0
+        with patch("interpreter.device.SerialDevice") as serial, patch("interpreter.device.time.sleep") as sleep:
             device = serial.return_value.__enter__.return_value
             device.send_frame.side_effect = DeviceError("ERR")
             with self.assertRaises(DeviceError):
                 run_device(program, "port")
             device.send_frame.assert_called_once()
             serial.return_value.__exit__.assert_called_once()
-            clock.sleep.assert_not_called()
+            sleep.assert_not_called()
