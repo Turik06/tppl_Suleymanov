@@ -1,0 +1,6 @@
+__pycache__/
+.coverage
+.pytest_cache/
+temp_pressure.csv
+accel.csv
+*.csv.*.bak
