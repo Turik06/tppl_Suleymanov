@@ -1,3 +1,4 @@
+import math
 import os
 import select
 import sys
@@ -11,7 +12,16 @@ from .errors import DeviceError
 from .interpreter import Interpreter, LedState, Snapshot
 
 DEFAULT_DEVICE_LEDS = 8
-STARTUP_WAIT = 2.0
+DEFAULT_BAUDRATE = 115200
+DEFAULT_STARTUP_WAIT = 2.0
+STARTUP_QUIET = 0.2
+BAUD_RATES = {
+    9600: termios.B9600,
+    19200: termios.B19200,
+    38400: termios.B38400,
+    57600: termios.B57600,
+    115200: termios.B115200,
+}
 
 
 def effective_color(led: LedState) -> tuple[int, int, int]:
@@ -52,21 +62,32 @@ def encode_frame(snapshot: Snapshot, device_leds: int = DEFAULT_DEVICE_LEDS) -> 
 
 class SerialDevice:
 
-    def __init__(self, port: str, timeout: float = 1.0):
+    def __init__(
+        self, port: str, timeout: float = 2.0, *,
+        baudrate: int = DEFAULT_BAUDRATE, startup_wait: float = DEFAULT_STARTUP_WAIT,
+    ):
+        if baudrate not in BAUD_RATES:
+            raise ValueError(f"Неподдерживаемая скорость порта: {baudrate}")
+        if not math.isfinite(startup_wait) or startup_wait < 0:
+            raise ValueError("--startup-wait должен быть конечным неотрицательным числом")
         self.port = port
         self.timeout = timeout
+        self.baudrate = baudrate
+        self.startup_wait = startup_wait
         self._fd = None
         self._original = None
 
     def __enter__(self):
-        self._fd = os.open(self.port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        try:
+            self._fd = os.open(self.port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        except FileNotFoundError as error:
+            raise DeviceError(f"Порт {self.port} не найден. Проверьте путь в --device") from error
+        except PermissionError as error:
+            raise DeviceError(f"Нет прав на чтение и запись порта {self.port}") from error
         try:
             self._configure()
-            deadline = time.monotonic() + STARTUP_WAIT
-            with suppress(TimeoutError):
-                while self._read_response(deadline) != b"READY":
-                    pass
-            termios.tcflush(self._fd, termios.TCIFLUSH)
+            self._drain_startup()
+            self._first_frame = True
         except BaseException:
             self.close()
             raise
@@ -77,11 +98,24 @@ class SerialDevice:
             self._original = termios.tcgetattr(self._fd)
             tty.setraw(self._fd, termios.TCSANOW)
             settings = termios.tcgetattr(self._fd)
-            settings[2] = termios.CLOCAL | termios.CREAD | termios.CS8
-            settings[4] = settings[5] = termios.B115200
+            settings[2] &= ~(termios.CSIZE | termios.PARENB | termios.CSTOPB | termios.CRTSCTS)
+            settings[2] |= termios.CLOCAL | termios.CREAD | termios.CS8
+            settings[4] = settings[5] = BAUD_RATES[self.baudrate]
             termios.tcsetattr(self._fd, termios.TCSANOW, settings)
         except termios.error as error:
             raise DeviceError(f"Не удалось настроить порт {self.port}: {error}") from error
+
+    def _drain_startup(self) -> None:
+        deadline = time.monotonic() + self.startup_wait
+        received = False
+        while (remaining := deadline - time.monotonic()) > 0:
+            if not select.select([self._fd], [], [], min(STARTUP_QUIET, remaining))[0]:
+                if received:
+                    break
+                continue
+            if not os.read(self._fd, 1024):
+                raise ConnectionError(f"Устройство {self.port} отключено")
+            received = True
 
     def __exit__(self, exc_type, exc_value, traceback):
         self.close()
@@ -95,7 +129,8 @@ class SerialDevice:
             self._fd = None
             self._original = None
 
-    def _read_response(self, deadline: float) -> bytes:
+    def _read_response(self) -> bytes:
+        deadline = time.monotonic() + self.timeout
         response = bytearray()
         while True:
             remaining = deadline - time.monotonic()
@@ -103,7 +138,11 @@ class SerialDevice:
                 message = bytes(response).removesuffix(b"\r")
                 if message in (b"READY", b"OK", b"ERR"):
                     return message
-                raise TimeoutError(f"Истекло время ожидания ответа от {self.port}")
+                raise TimeoutError(
+                    f"Истекло время ожидания ответа от {self.port} "
+                    f"({self.timeout:g} с, {self.baudrate} бод). "
+                    "Проверьте --baud и прошивку. Если плата долго загружается, увеличьте --startup-wait"
+                )
             char = os.read(self._fd, 1)
             if not char:
                 raise ConnectionError(f"Устройство {self.port} отключено")
@@ -111,10 +150,7 @@ class SerialDevice:
                 return bytes(response).removesuffix(b"\r")
             response.extend(char)
 
-    def send_frame(self, frame: str) -> None:
-        if self._fd is None:
-            raise DeviceError("Порт закрыт")
-
+    def _write_frame(self, frame: str) -> None:
         data = memoryview(frame.encode("ascii"))
         deadline = time.monotonic() + self.timeout
         while data:
@@ -126,21 +162,36 @@ class SerialDevice:
                 raise ConnectionError(f"Устройство {self.port} отключено")
             data = data[written:]
 
-        deadline = time.monotonic() + self.timeout
-        response = self._read_response(deadline)
+    def send_frame(self, frame: str) -> None:
+        if self._fd is None:
+            raise DeviceError("Порт закрыт")
+
+        self._write_frame(frame)
+        first_frame = self._first_frame
+        self._first_frame = False
+        response = self._read_response()
         if response == b"READY":
-            response = self._read_response(deadline)
+            try:
+                response = self._read_response()
+            except TimeoutError:
+                if not first_frame:
+                    raise
+                self._write_frame(frame)
+                response = self._read_response()
         if response == b"ERR":
             raise DeviceError("Устройство отклонило кадр (ERR)")
         if response != b"OK":
             raise DeviceError(f"Неизвестный ответ устройства: {response!r}")
 
 
-def run_device(program: Program, port: str, device_leds: int = DEFAULT_DEVICE_LEDS) -> int:
+def run_device(
+    program: Program, port: str, device_leds: int = DEFAULT_DEVICE_LEDS, *,
+    baudrate: int = DEFAULT_BAUDRATE, startup_wait: float = DEFAULT_STARTUP_WAIT,
+) -> int:
     interpreter = Interpreter(program)
     _check_capacity(interpreter.led_count, device_leds)
 
-    with SerialDevice(port) as device:
+    with SerialDevice(port, baudrate=baudrate, startup_wait=startup_wait) as device:
         deadline = 0.0
 
         def send_snapshot(snapshot: Snapshot) -> None:

@@ -107,13 +107,24 @@ class MainTests(unittest.TestCase):
     def test_help(self):
         code, stdout, stderr = self.run_main("--help")
         self.assertEqual((code, stderr), (0, ""))
-        self.assertIn("--port", stdout)
-        self.assertIn("--device-leds", stdout)
+        for option in ("--port", "--device", "--baud", "--startup-wait", "--device-leds", "--simulate"):
+            self.assertIn(option, stdout)
+
+    def test_explicit_simulation_matches_default(self):
+        self.path.write_text("leds 1; on all;", encoding="utf-8")
+        self.assertEqual(self.run_main(str(self.path), "--simulate"), self.run_main(str(self.path)))
 
     def test_invalid_arguments_exit_with_code_two(self):
         for args in (
             [], ["a.glow", "b.glow"], ["a.glow", "--port"],
             ["a.glow", "--device-leds", "16"],
+            ["a.glow", "--baud", "115200"],
+            ["a.glow", "--startup-wait", "0"],
+            ["a.glow", "--simulate", "--device", "port"],
+            ["a.glow", "--device", "port", "--baud", "115"],
+            ["a.glow", "--device", "port", "--startup-wait", "-1"],
+            ["a.glow", "--port", "port", "--startup-wait", "nan"],
+            ["a.glow", "--port", "port", "--startup-wait", "inf"],
             ["a.glow", "--port", "port", "--device-leds", "0"],
             ["a.glow", "--port", "port", "--device-leds", "abc"],
         ):
@@ -129,7 +140,19 @@ class MainTests(unittest.TestCase):
             with self.subTest(options=options), patch("main.run_device") as run_device:
                 result = self.run_main(str(self.path), "--port", "/dev/pts/3", *options)
                 self.assertEqual(result, (0, "", ""))
-                run_device.assert_called_once_with(Parser(source).parse(), "/dev/pts/3", capacity)
+                run_device.assert_called_once_with(
+                    Parser(source).parse(), "/dev/pts/3", capacity, baudrate=115200, startup_wait=2.0,
+                )
+
+    def test_custom_settings_reach_serial_device(self):
+        self.path.write_text("leds 1; on all;", encoding="utf-8")
+        for flag, wait in (("--device", 3.5), ("--port", 0)):
+            with self.subTest(flag=flag), patch("interpreter.device.SerialDevice") as serial:
+                result = self.run_main(
+                    str(self.path), flag, "/dev/ttyACM0", "--baud", "57600", "--startup-wait", str(wait),
+                )
+                self.assertEqual(result, (0, "", ""))
+                serial.assert_called_once_with("/dev/ttyACM0", baudrate=57600, startup_wait=wait)
 
     def test_capacity_mismatch_and_missing_port(self):
         port = str(self.path.parent / "missing-port")

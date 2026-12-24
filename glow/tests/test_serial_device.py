@@ -4,6 +4,7 @@ import select
 import sys
 import termios
 import unittest
+from functools import partial
 from unittest.mock import call, patch
 
 from interpreter.device import SerialDevice, run_device
@@ -17,14 +18,12 @@ class SerialDeviceTests(unittest.TestCase):
         self.addCleanup(os.close, self.master)
         self.addCleanup(os.close, self.slave)
         self.port = os.ttyname(self.slave)
-        startup_wait = patch("interpreter.device.STARTUP_WAIT", 0.05)
-        startup_wait.start()
-        self.addCleanup(startup_wait.stop)
+        self.open_device = partial(SerialDevice, self.port, startup_wait=0.05)
 
     def test_ready_and_two_frames_on_one_connection(self):
         original = termios.tcgetattr(self.slave)
         os.write(self.master, b"READY\n")
-        with SerialDevice(self.port) as device:
+        with self.open_device() as device:
             settings = termios.tcgetattr(self.slave)
             self.assertEqual(settings[4:6], [termios.B115200, termios.B115200])
             self.assertFalse(settings[3] & (termios.ICANON | termios.ECHO))
@@ -39,9 +38,92 @@ class SerialDeviceTests(unittest.TestCase):
 
     def test_reconnect_and_late_ready(self):
         for reply in (b"OK\n", b"READY\nOK\n"):
-            with self.subTest(reply=reply), SerialDevice(self.port, timeout=0.05) as device:
+            with (
+                self.subTest(reply=reply),
+                self.open_device(timeout=0.05) as device,
+                patch.object(device, "_write_frame", wraps=device._write_frame) as write,
+            ):
                 os.write(self.master, reply)
-                device.send_frame("F" + "000000" * 8 + "\n")
+                frame = "F" + "000000" * 8 + "\n"
+                device.send_frame(frame)
+                write.assert_called_once_with(frame)
+
+    def test_configures_baud_and_8n1_without_startup_wait(self):
+        for rate in (9600, 19200, 38400, 57600, 115200):
+            with (
+                self.subTest(rate=rate),
+                patch("interpreter.device.select.select") as select_port,
+                self.open_device(baudrate=rate, startup_wait=0) as device,
+            ):
+                select_port.assert_not_called()
+                self.assertEqual(device.timeout, 2.0)
+                settings = termios.tcgetattr(self.slave)
+                self.assertEqual(settings[4:6], [getattr(termios, f"B{rate}")] * 2)
+                self.assertEqual(settings[2] & termios.CSIZE, termios.CS8)
+                self.assertFalse(settings[2] & (termios.CSTOPB | termios.PARENB | termios.CRTSCTS))
+
+    def test_invalid_settings_fail_before_open(self):
+        for options in ({"baudrate": 115}, {"startup_wait": -1}, {"startup_wait": float("nan")}):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                self.open_device(**options)
+
+    def test_startup_waits_for_quiet_after_last_chunk(self):
+        readable = ([self.slave], [], [])
+        idle = ([], [], [])
+        with (
+            patch("interpreter.device.select.select", side_effect=[idle, readable, readable, idle]) as poll,
+            patch("interpreter.device.os.read", side_effect=[b"READY\r\n", b"booted\n"]) as read,
+            SerialDevice(self.port),
+        ):
+            self.assertEqual(read.call_count, 2)
+            self.assertEqual([c.args[3] for c in poll.call_args_list], [0.2] * 4)
+
+    def test_disconnect_during_startup_restores_settings(self):
+        original = termios.tcgetattr(self.slave)
+        with (
+            patch("interpreter.device.select.select", return_value=([self.slave], [], [])),
+            patch("interpreter.device.os.read", return_value=b""),
+            self.assertRaises(ConnectionError),
+            self.open_device(),
+        ):
+            self.fail("Ожидалось отключение устройства")
+        self.assertEqual(termios.tcgetattr(self.slave), original)
+
+    def test_retries_first_frame_once_after_late_ready_without_ack(self):
+        frame = "F" + "FF0000" * 8 + "\n"
+        with (
+            self.open_device(startup_wait=0, timeout=0.05) as device,
+            patch.object(device, "_write_frame", wraps=device._write_frame) as write,
+        ):
+            with patch.object(device, "_read_response", side_effect=[b"READY", TimeoutError(), b"OK"]):
+                device.send_frame(frame)
+            self.assertEqual(write.call_args_list, [call(frame), call(frame)])
+            write.reset_mock()
+            os.write(self.master, b"READY\n")
+            with self.assertRaisesRegex(TimeoutError, "115200"):
+                device.send_frame(frame)
+            write.assert_called_once_with(frame)
+
+    def test_no_retry_on_silence_or_rejection(self):
+        frame = "F" + "FF0000" * 8 + "\n"
+        for reply, error in ((b"", TimeoutError), (b"READY\nERR\n", DeviceError)):
+            with (
+                self.subTest(reply=reply),
+                self.open_device(startup_wait=0, timeout=0.05) as device,
+                patch.object(device, "_write_frame", wraps=device._write_frame) as write,
+            ):
+                os.write(self.master, reply)
+                with self.assertRaises(error):
+                    device.send_frame(frame)
+                write.assert_called_once_with(frame)
+
+    def test_port_access_denied(self):
+        with (
+            patch("interpreter.device.os.open", side_effect=PermissionError),
+            self.assertRaisesRegex(DeviceError, "Нет прав"),
+            self.open_device(),
+        ):
+            self.fail("Ожидалась ошибка доступа")
 
     def test_response_errors_restore_port_settings(self):
         original = termios.tcgetattr(self.slave)
@@ -49,7 +131,7 @@ class SerialDeviceTests(unittest.TestCase):
             with (
                 self.subTest(reply=reply),
                 self.assertRaisesRegex(DeviceError, message),
-                SerialDevice(self.port, timeout=0.05) as device,
+                self.open_device(timeout=0.05) as device,
             ):
                 os.write(self.master, reply)
                 device.send_frame("F000000\n")
@@ -57,13 +139,13 @@ class SerialDeviceTests(unittest.TestCase):
 
     def test_incomplete_reply_times_out(self):
         for reply in (b"O", b"OKjunk"):
-            with self.subTest(reply=reply), SerialDevice(self.port, timeout=0.05) as device:
+            with self.subTest(reply=reply), self.open_device(timeout=0.05) as device:
                 os.write(self.master, reply)
                 with self.assertRaises(TimeoutError):
                     device.send_frame("F000000\n")
 
     def test_reply_without_newline(self):
-        with SerialDevice(self.port, timeout=0.05) as device:
+        with self.open_device(timeout=0.05) as device:
             for reply in (b"OK", b"OK\r"):
                 os.write(self.master, reply)
                 device.send_frame("F000000\n")
@@ -76,7 +158,7 @@ class SerialDeviceTests(unittest.TestCase):
         for greeting in (b"BOOT\nREADY\nnoise\n", b"BOOT\nREADY", b"noise"):
             with self.subTest(greeting=greeting):
                 os.write(self.master, greeting)
-                with SerialDevice(self.port, timeout=0.05) as device:
+                with self.open_device(timeout=0.05) as device:
                     os.write(self.master, b"OK\n")
                     device.send_frame("F000000\n")
                 self.assertEqual(termios.tcgetattr(self.slave), original)
@@ -87,7 +169,7 @@ class SerialDeviceTests(unittest.TestCase):
                 self.fail("Ожидалась ошибка открытия порта")
 
     def test_partial_writes_send_whole_frame(self):
-        with SerialDevice(self.port, timeout=0.05) as device:
+        with self.open_device(timeout=0.05) as device:
             os.write(self.master, b"OK\n")
             with patch("interpreter.device.os.write", side_effect=[3, 5]) as write:
                 device.send_frame("F010203\n")
@@ -95,21 +177,21 @@ class SerialDeviceTests(unittest.TestCase):
         self.assertEqual(write.call_args_list[1].args[1], b"0203\n")
 
     def test_closed_port_cannot_be_used(self):
-        with SerialDevice(self.port, timeout=0.05) as device:
+        with self.open_device(timeout=0.05) as device:
             device.close()
         with self.assertRaisesRegex(DeviceError, "закрыт"):
             device.send_frame("F010203\n")
 
     def test_blocked_write_times_out(self):
         with (
-            SerialDevice(self.port, timeout=0.05) as device,
+            self.open_device(timeout=0.05) as device,
             patch("interpreter.device.select.select", return_value=([], [], [])),
             self.assertRaisesRegex(TimeoutError, "отправки"),
         ):
             device.send_frame("F010203\n")
 
     def test_disconnection_during_write_or_read(self):
-        with SerialDevice(self.port, timeout=0.05) as device:
+        with self.open_device(timeout=0.05) as device:
             with patch("interpreter.device.os.write", return_value=0), self.assertRaises(ConnectionError):
                 device.send_frame("F010203\n")
             os.write(self.master, b"OK\n")
