@@ -11,6 +11,7 @@ from pathlib import Path
 from queue import Queue
 from threading import Thread
 
+
 HOSTS = ("95.163.237.76", "84.237.21.36")
 TIMEOUT = 2
 CONNECTIONS = 4
