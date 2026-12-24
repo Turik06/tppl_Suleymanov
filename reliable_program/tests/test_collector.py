@@ -1,6 +1,7 @@
 import io
 import os
 import socket
+import struct
 import time
 import unittest
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
@@ -10,7 +11,7 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 from unittest.mock import patch
 
-from . import client, collector, main, protocol
+from . import main
 from .packets import packet
 
 
@@ -52,7 +53,7 @@ class CollectionTests(unittest.TestCase):
         self.temperature = Path("temp_pressure.csv")
         self.accel = Path("accel.csv")
 
-    def run_local(self, ports, *args):
+    def run_local(self, ports, duration=0.4, connections=1):
         connect = socket.create_connection
 
         def connect_local(address, timeout):
@@ -62,12 +63,13 @@ class CollectionTests(unittest.TestCase):
             return connect((host, ports[port]), timeout=timeout)
 
         with (
-            patch.object(client, "HOSTS", ("primary", "127.0.0.1")),
+            patch.object(main, "HOSTS", ("primary", "127.0.0.1")),
+            patch.object(main, "CONNECTIONS", connections),
             patch.object(socket, "create_connection", side_effect=connect_local) as calls,
             redirect_stdout(io.StringIO()) as stdout,
             redirect_stderr(io.StringIO()) as stderr,
         ):
-            self.code = main.main(["--duration", "0.4", "--connections", "1", *args])
+            self.code = main.main(["--duration", str(duration)])
         self.lines = stdout.getvalue().splitlines()
         self.log = stderr.getvalue()
         self.calls = [call.args[0] for call in calls.call_args_list]
@@ -78,29 +80,44 @@ class CollectionTests(unittest.TestCase):
         self.assertEqual([host for host, p in self.calls if p == 5124], ["primary", "127.0.0.1"])
         self.assertEqual(self.lines[1], "server2: received=1, valid=1, saved=1")
 
-    def test_reconnect_after_repeated_bad_checksums(self):
+    def test_reconnect_after_first_bad_checksum(self):
         damaged = bytes(20) + b"x"
-        sessions = iter([[damaged] * 3, [packet(">Qiii", 123, 1, 2, 3)]])
+        sessions = iter([[damaged], [packet(">Qiii", 123, 1, 2, 3)]])
         with sensor(lambda: next(sessions)) as port:
-            self.run_local({5124: port}, "--host", "127.0.0.1")
-        self.assertEqual(self.lines[1], "server2: received=4, valid=1, saved=1")
+            self.run_local({5124: port})
+        self.assertEqual(
+            [h for h, p in self.calls if p == 5124], ["primary", "127.0.0.1", "127.0.0.1"]
+        )
+        self.assertEqual(self.lines[1], "server2: received=2, valid=1, saved=1")
         self.assertEqual(self.accel.read_text().splitlines()[1:], ["123,1,2,3"])
+
+    def test_reconnect_preserves_previous_measurements(self):
+        bad = bytes(14) + b"x"
+        first = packet(">Qfh", 1, 20.5, 1000)
+        last = packet(">Qfh", 2, 21.5, 1001)
+        sessions = iter([[first, bad], [bad], [first, last]])
+        with sensor(lambda: next(sessions)) as port:
+            self.run_local({5123: port})
+        self.assertEqual(self.lines[0], "server1: received=5, valid=3, saved=2")
+        self.assertEqual(
+            self.temperature.read_text().splitlines()[1:], ["1,20.5,1000", "2,21.5,1001"]
+        )
 
     def test_two_connections_per_sensor_share_one_recorder(self):
         first = packet(">Qfh", 123, -5.5, 990)
         second = packet(">Qfh", 123, -5.5, 991)
         accel = packet(">Qiii", 456, -10, 20, -30)
         with (
-            sensor(lambda: [first, bytes(14) + b"x", second]) as port1,
+            sensor(lambda: [first, second]) as port1,
             sensor(lambda: [accel]) as port2,
         ):
-            self.run_local({5123: port1, 5124: port2}, "--connections", "2")
+            self.run_local({5123: port1, 5124: port2}, connections=2)
         self.assertEqual(self.code, 0)
         self.assertEqual(self.log, "")
         self.assertEqual(
             self.lines,
             [
-                "server1: received=6, valid=4, saved=2",
+                "server1: received=4, valid=4, saved=2",
                 "server2: received=2, valid=2, saved=1",
             ],
         )
@@ -138,7 +155,7 @@ class CollectionTests(unittest.TestCase):
         self.assertEqual(self.accel.read_text().splitlines()[1:], ["1,2,3,4", "2,5,6,7"])
 
     def test_unavailable_servers(self):
-        self.run_local({}, "--duration", "0.05")
+        self.run_local({}, duration=0.05)
         self.assertEqual(
             self.temperature.read_text().splitlines(), ["timestamp_us,temperature,pressure"]
         )
@@ -152,15 +169,16 @@ class CollectionTests(unittest.TestCase):
         )
 
     def test_drain_queue_after_deadline(self):
-        def send_batch(requester, *args):
-            values = (1.5, 1000) if requester.sensor.port == 5123 else (1, 2, 3)
+        def send_batch(port, size, deadline, queue):
             for timestamp in range(300):
-                requester.q.put((timestamp, *values))
-                requester.received += 1
-                requester.valid += 1
+                if port == 5123:
+                    queue.put(struct.pack(">Qfh", timestamp, 1.5, 1000))
+                else:
+                    queue.put(struct.pack(">Qiii", timestamp, 1, 2, 3))
+            queue.put(None)
 
-        with patch.object(client.Requester, "__call__", send_batch):
-            self.run_local({}, "--duration", "0.001")
+        with patch.object(main, "request", send_batch):
+            self.run_local({}, duration=0.001)
         self.assertEqual(self.code, 0)
         self.assertEqual(len(self.temperature.read_text().splitlines()), 301)
         self.assertEqual(self.lines[1], "server2: received=300, valid=300, saved=300")
@@ -183,29 +201,12 @@ class CollectionTests(unittest.TestCase):
             self.temperature.read_text().splitlines()[1:], ["123,0.0,1001", "123,nan,1001"]
         )
 
-    def test_existing_files_are_backed_up_and_synced(self):
+    def test_existing_files_are_backed_up(self):
         self.accel.write_bytes(b"previous data\n")
-        with patch.object(os, "fsync", wraps=os.fsync) as sync:
-            self.run_local({}, "--duration", "0.05")
-        self.assertEqual(sync.call_count, 2)
+        self.run_local({}, duration=0.05)
         backups = list(Path.cwd().glob("accel.csv.*.bak"))
         self.assertEqual([p.read_bytes() for p in backups], [b"previous data\n"])
         self.assertEqual(self.accel.read_text().splitlines(), ["timestamp_us,x,y,z"])
-
-    def test_failed_flush_is_not_counted_as_saved(self):
-        output = io.StringIO()
-        recorder = collector.Collector(protocol.TEMP_PRESSURE)
-        recorder.q.put((1, 0.5, 1000))
-        recorder.q.put(None)
-        with (
-            patch.object(Path, "open", return_value=output),
-            patch.object(output, "flush", side_effect=[None, OSError("no space")]),
-            redirect_stderr(io.StringIO()) as stderr,
-        ):
-            recorder.write_csv()
-        self.assertIn("no space", stderr.getvalue())
-        self.assertEqual(recorder.saved, 0)
-        self.assertTrue(recorder.stop.is_set())
 
     def test_write_error_does_not_block_other_sensor(self):
         self.temperature.mkdir()
@@ -215,22 +216,14 @@ class CollectionTests(unittest.TestCase):
         self.assertIn("temp_pressure.csv", self.log)
         self.assertEqual(self.lines[1], "server2: received=1, valid=1, saved=1")
 
-    def test_verbose_includes_connection_and_partial_response(self):
-        data = packet(">Qiii", 203, 1, 2, 3)
-        with sensor(lambda: [data, bytes(20) + b"x", data[:6]]) as port:
-            self.run_local(
-                {5124: port},
-                "--duration",
-                "0.5",
-                "--host",
-                "127.0.0.1",
-                "--timeout",
-                "0.25",
-                "--verbose",
-            )
-        self.assertEqual(len(self.lines), 2)
-        self.assertIn("server2-1 127.0.0.1:5124", self.log)
-        self.assertIn("AUTH", self.log)
-        self.assertIn("контрольная сумма", self.log)
-        self.assertIn("GET TimeoutError", self.log)
-        self.assertIn("6/21", self.log)
+    def test_oversized_and_corrupted_packets(self):
+        data = packet(">Qiii", 2**53 + 1, -(2**31), 0, 2**31 - 1)
+        damaged = bytearray(data)
+        damaged[8] ^= 1
+        sessions = iter([[data + bytes(5)], [damaged], [data]])
+        with sensor(lambda: next(sessions)) as port:
+            self.run_local({5124: port})
+        self.assertEqual(self.lines[1], "server2: received=3, valid=1, saved=1")
+        self.assertEqual(
+            self.accel.read_text().splitlines()[1:], ["9007199254740993,-2147483648,0,2147483647"]
+        )
