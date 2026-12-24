@@ -3,13 +3,7 @@ import math
 import sys
 from pathlib import Path
 
-from interpreter.device import (
-    BAUD_RATES,
-    DEFAULT_BAUDRATE,
-    DEFAULT_DEVICE_LEDS,
-    DEFAULT_STARTUP_WAIT,
-    run_device,
-)
+from interpreter import device
 from interpreter.errors import GlowError, SemanticErrors
 from interpreter.parser import Parser
 from interpreter.simulation import simulate
@@ -23,36 +17,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("file", type=Path, metavar="FILE", help="файл .glow в UTF-8")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--simulate", action="store_true", help="симуляция без платы")
-    mode.add_argument(
-        "--device", "--port", dest="port", metavar="PORT",
-        help="порт устройства, например /dev/ttyACM0",
-    )
-    parser.add_argument(
-        "--baud", type=int, choices=BAUD_RATES,
-        help=f"скорость порта в бодах (по умолчанию {DEFAULT_BAUDRATE})",
-    )
-    parser.add_argument(
-        "--startup-wait", type=float, metavar="SECONDS",
-        help=f"ожидание загрузки платы в секундах (по умолчанию {DEFAULT_STARTUP_WAIT:g})",
-    )
-    parser.add_argument(
-        "--device-leds", type=int, metavar="N",
-        help=f"число светодиодов устройства (по умолчанию {DEFAULT_DEVICE_LEDS})",
-    )
+    mode.add_argument("--device", "--port", dest="port", help="порт Arduino, например /dev/ttyACM0")
+    parser.add_argument("--baud", type=int, choices=device.BAUD_RATES, help="скорость порта")
+    parser.add_argument("--startup-wait", type=float, help="ожидание запуска платы в секундах")
+    parser.add_argument("--device-leds", type=int, help="число светодиодов устройства")
     args = parser.parse_args(argv)
-    if args.port is None:
-        for option in ("baud", "startup_wait", "device_leds"):
-            if getattr(args, option) is not None:
-                parser.error(f"--{option.replace('_', '-')} требует указания --device или --port")
-    if args.baud is None:
-        args.baud = DEFAULT_BAUDRATE
+
+    if args.port is None and any(x is not None for x in (args.baud, args.startup_wait, args.device_leds)):
+        parser.error("Для настроек платы укажите --device или --port")
+    args.baud = args.baud or device.DEFAULT_BAUDRATE
     if args.startup_wait is None:
-        args.startup_wait = DEFAULT_STARTUP_WAIT
-    elif not math.isfinite(args.startup_wait) or args.startup_wait < 0:
-        parser.error("--startup-wait должен быть конечным неотрицательным числом")
+        args.startup_wait = device.DEFAULT_STARTUP_WAIT
     if args.device_leds is None:
-        args.device_leds = DEFAULT_DEVICE_LEDS
-    elif args.device_leds <= 0:
+        args.device_leds = device.DEFAULT_DEVICE_LEDS
+    if not 0 <= args.startup_wait < math.inf:
+        parser.error("--startup-wait должен быть неотрицательным числом")
+    if args.device_leds <= 0:
         parser.error("--device-leds должен быть положительным целым числом")
     return args
 
@@ -73,7 +53,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.port is None:
             simulate(program, sys.stdout)
         else:
-            run_device(
+            device.run_device(
                 program, args.port, args.device_leds,
                 baudrate=args.baud, startup_wait=args.startup_wait,
             )

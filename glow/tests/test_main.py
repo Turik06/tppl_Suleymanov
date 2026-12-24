@@ -137,7 +137,7 @@ class MainTests(unittest.TestCase):
         source = "leds 1; on all;"
         self.path.write_text(source, encoding="utf-8")
         for options, capacity in (([], 8), (["--device-leds", "16"], 16)):
-            with self.subTest(options=options), patch("main.run_device") as run_device:
+            with self.subTest(options=options), patch("interpreter.device.run_device") as run_device:
                 result = self.run_main(str(self.path), "--port", "/dev/pts/3", *options)
                 self.assertEqual(result, (0, "", ""))
                 run_device.assert_called_once_with(
@@ -167,7 +167,7 @@ class MainTests(unittest.TestCase):
     def test_device_failure_is_reported_on_stderr(self):
         self.path.write_text("leds 1;", encoding="utf-8")
         for error in (DeviceError("ERR"), TimeoutError("таймаут")):
-            with self.subTest(error=error), patch("main.run_device", side_effect=error):
+            with self.subTest(error=error), patch("interpreter.device.run_device", side_effect=error):
                 code, stdout, stderr = self.run_main(str(self.path), "--port", "port")
                 self.assertEqual((code, stdout), (1, ""))
                 self.assertIn(str(error), stderr)
