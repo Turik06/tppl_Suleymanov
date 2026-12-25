@@ -88,7 +88,6 @@ def remove_outliers(path, columns, rows):
     if not outliers:
         return 0
 
-    # Заменяем CSV только после того, как полностью записали очищенную версию.
     temp_path = None
     try:
         with NamedTemporaryFile(
@@ -108,7 +107,7 @@ def remove_outliers(path, columns, rows):
 def collect(port, fmt, filename, header, deadline):
     size = struct.calcsize(fmt) + 1
     queue = Queue(maxsize=256)
-    seen = {}  # Индекс дублей с сохранением порядка строк для очистки CSV.
+    seen = {}
     columns = header.split(",")
     received = valid = active = 0
     failed = False
@@ -136,7 +135,6 @@ def collect(port, fmt, filename, header, deadline):
                 row = struct.unpack(fmt, payload)
                 if not all(map(math.isfinite, row[1:])):
                     continue
-                # У первого датчика измеряется абсолютное давление.
                 if fmt == ">Qfh" and row[2] <= 0:
                     continue
                 if row not in seen:
