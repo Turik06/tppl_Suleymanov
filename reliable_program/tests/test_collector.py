@@ -89,6 +89,7 @@ class CollectionTests(unittest.TestCase):
             [h for h, p in self.calls if p == 5124], ["primary", "127.0.0.1", "127.0.0.1"]
         )
         self.assertEqual(self.lines[1], "server2: received=2, valid=1, saved=1")
+        self.assertIn("accel.csv: valid/received = 50.0%, ниже 60%", self.log)
         self.assertEqual(self.accel.read_text().splitlines()[1:], ["123,1,2,3"])
 
     def test_reconnect_preserves_previous_measurements(self):
@@ -99,6 +100,7 @@ class CollectionTests(unittest.TestCase):
         with sensor(lambda: next(sessions)) as port:
             self.run_local({5123: port})
         self.assertEqual(self.lines[0], "server1: received=5, valid=3, saved=2")
+        self.assertEqual(self.log, "")
         self.assertEqual(
             self.temperature.read_text().splitlines()[1:], ["1,20.5,1000", "2,21.5,1001"]
         )
@@ -184,21 +186,86 @@ class CollectionTests(unittest.TestCase):
         self.assertEqual(self.lines[1], "server2: received=300, valid=300, saved=300")
         self.assertEqual(len(self.accel.read_text().splitlines()), 301)
 
-    def test_identical_nan_packets_are_duplicates(self):
-        data = packet(">Qfh", 123, float("nan"), 1010)
-        with sensor(lambda: [data, data]) as port:
+    def test_nonfinite_temperature_and_invalid_pressure(self):
+        packets = [
+            packet(">Qfh", 1, float("nan"), 1010),
+            packet(">Qfh", 2, float("inf"), 1010),
+            packet(">Qfh", 3, float("-inf"), 1010),
+            packet(">Qfh", 4, 999.99, -500),
+            packet(">Qfh", 5, 20.0, 0),
+            packet(">Qfh", 6, 21.5, 1001),
+        ]
+        with sensor(lambda: packets) as port:
             self.run_local({5123: port})
-        self.assertEqual(self.lines[0], "server1: received=2, valid=2, saved=1")
+        self.assertEqual(self.lines[0], "server1: received=6, valid=6, saved=1")
+        self.assertEqual(self.temperature.read_text().splitlines()[1:], ["6,21.5,1001"])
 
-    def test_signed_zero_and_distinct_nan_payloads(self):
+    def test_filtered_and_duplicate_packets_still_count_as_valid(self):
+        packets = [packet(">Qfh", t, 20.0, 1001) for t in (1, 2, 3, 3)]
+        packets.append(packet(">Qfh", 4, 999.99, -500))
+        with sensor(lambda: packets) as port:
+            self.run_local({5123: port})
+        self.assertEqual(self.lines[0], "server1: received=5, valid=5, saved=3")
+        self.assertEqual(self.log, "")
+
+    def test_outliers_are_removed_and_target_uses_valid_packets(self):
+        def send_batch(port, size, deadline, queue):
+            if port == 5124:
+                for timestamp in range(60):
+                    x = 1 if timestamp < 50 else 1000
+                    queue.put(struct.pack(">Qiii", timestamp, x, 0, 1))
+                for _ in range(40):
+                    queue.put(b"")
+            queue.put(None)
+
+        with patch.object(main, "request", send_batch):
+            self.run_local({})
+        self.assertEqual(self.code, 0)
+        self.assertEqual(self.lines[1], "server2: received=100, valid=60, saved=50")
+        self.assertEqual(self.log, "accel.csv: удалено строк с выбросами: 10\n")
+        self.assertEqual(
+            self.accel.read_text().splitlines(),
+            ["timestamp_us,x,y,z", *(f"{timestamp},1,0,1" for timestamp in range(50))],
+        )
+
+    def test_timestamp_outlier_is_removed_from_four_rows(self):
+        packets = [packet(">Qiii", t, 1, 2, 3) for t in (1, 2, 3, 100)]
+        with sensor(lambda: packets) as port:
+            self.run_local({5124: port})
+        self.assertEqual(self.lines[1], "server2: received=4, valid=4, saved=3")
+        self.assertEqual(
+            self.accel.read_text().splitlines(),
+            ["timestamp_us,x,y,z", "1,1,2,3", "2,1,2,3", "3,1,2,3"],
+        )
+
+    def test_failed_cleanup_keeps_original_csv_and_saved_count(self):
+        def send_batch(port, size, deadline, queue):
+            if port == 5124:
+                for timestamp in range(20):
+                    x = 1 if timestamp < 19 else 1000
+                    queue.put(struct.pack(">Qiii", timestamp, x, 0, 1))
+            queue.put(None)
+
+        with (
+            patch.object(main, "request", send_batch),
+            patch.object(Path, "replace", side_effect=OSError("replace failed")),
+        ):
+            self.run_local({})
+        self.assertEqual(self.code, 1)
+        self.assertEqual(self.lines[1], "server2: received=20, valid=20, saved=20")
+        self.assertIn("ошибка очистки CSV: replace failed", self.log)
+        self.assertEqual(self.accel.read_text().splitlines()[-1], "19,1000,0,1")
+        self.assertEqual(list(Path.cwd().glob("*.tmp")), [])
+
+    def test_signed_zero_duplicates_and_distinct_nan_payloads(self):
         packets = [
             packet(">QIh", 123, bits, 1001) for bits in (0, 0x80000000, 0x7FC00001, 0x7FC00002)
         ]
         with sensor(lambda: packets) as port:
             self.run_local({5123: port})
-        self.assertEqual(self.lines[0], "server1: received=4, valid=4, saved=2")
+        self.assertEqual(self.lines[0], "server1: received=4, valid=4, saved=1")
         self.assertEqual(
-            self.temperature.read_text().splitlines()[1:], ["123,0.0,1001", "123,nan,1001"]
+            self.temperature.read_text().splitlines()[1:], ["123,0.0,1001"]
         )
 
     def test_existing_files_are_backed_up(self):

@@ -29,18 +29,30 @@ class MainTests(unittest.TestCase):
         sock = MagicMock()
         sock.recv.side_effect = [b"a", b"bc"]
         with (
-            patch.object(time, "monotonic", side_effect=[1, 1, 1.1, 1.2, 1.6]),
+            patch.object(time, "monotonic", side_effect=[1, 1, 1.1, 1.2, 2.1]),
             self.assertRaises(TimeoutError),
         ):
-            main.exchange(sock, b"get", 15, 1.5)
+            main.exchange(sock, b"get", 15, 10)
         self.assertEqual(sock.recv.call_count, 2)
+        self.assertEqual(sock.settimeout.call_args_list[0].args, (1,))
 
     def test_rejected_auth_does_not_send_get(self):
-        sock = MagicMock()
-        sock.recv.return_value = b"denied!"
-        queue = Queue()
-        with patch.object(socket, "create_connection") as connect:
-            connect.return_value.__enter__.return_value = sock
-            main.request(5123, 15, time.monotonic() + 0.02, queue)
-        sock.sendall.assert_called_once_with(b"isu_pt")
-        self.assertIsNone(queue.get_nowait())
+        for deadline, connect_timeout in [(10, 3), (1.5, 0.5)]:
+            with (
+                self.subTest(deadline=deadline),
+                patch.object(socket, "create_connection") as connect,
+                patch.object(time, "monotonic", return_value=1) as clock,
+            ):
+                sock = connect.return_value.__enter__.return_value
+
+                def deny_access(size):
+                    clock.return_value = 11
+                    return b"denied!"
+
+                sock.recv.side_effect = deny_access
+                queue = Queue()
+                main.request(5123, 15, deadline, queue)
+
+                connect.assert_called_once_with((main.HOSTS[0], 5123), connect_timeout)
+                sock.sendall.assert_called_once_with(b"isu_pt")
+                self.assertIsNone(queue.get_nowait())
